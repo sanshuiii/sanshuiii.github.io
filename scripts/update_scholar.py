@@ -4,44 +4,80 @@
 Run by .github/workflows/scholar.yml once a day; the homepage reads the JSON
 in the browser. Standard library only, so the workflow needs no pip install.
 
-The file is rewritten only when the numbers change. On any failure (blocked
-by Scholar, page layout changed, suspicious drop) the script exits non-zero
-and leaves the last good data in place.
+Sources, in order:
+  1. SerpAPI's Google Scholar Author API, when SERPAPI_KEY is set (the
+     workflow passes it from the repo secret). Scholar blocks GitHub's
+     servers, so this is what works in the Action.
+  2. The Scholar profile page directly (works from a home connection).
+
+The file is rewritten only when the numbers change. If every source fails,
+or the numbers drop suspiciously, the script exits non-zero and leaves the
+last good data in place.
 """
 import datetime
 import json
+import os
 import pathlib
 import random
 import re
 import sys
 import time
+import urllib.parse
 import urllib.request
 
-PROFILE = "https://scholar.google.com/citations?user=PMKkElwAAAAJ&hl=en"
+AUTHOR_ID = "PMKkElwAAAAJ"
+PROFILE = f"https://scholar.google.com/citations?user={AUTHOR_ID}&hl=en"
 OUT = pathlib.Path(__file__).resolve().parent.parent / "data" / "scholar.json"
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 
-def fetch_stats(attempts=3):
-    last = None
-    for i in range(attempts):
-        if i:
-            time.sleep(20 * i + random.uniform(0, 10))
-        try:
-            req = urllib.request.Request(PROFILE, headers={
-                "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                body = r.read().decode("utf-8", "replace")
-            # Stats table cells, in order: citations (all, since), h-index (all, since), i10 (all, since)
-            stats = [int(x) for x in re.findall(r'class="gsc_rsb_std">(\d+)<', body)]
-            if len(stats) >= 6:
-                return stats[0], stats[2], stats[4]
-            last = "no stats table in response (probably a CAPTCHA page)"
-        except Exception as e:  # noqa: BLE001 - report and retry anything
-            last = repr(e)
-        print(f"attempt {i + 1} failed: {last}", file=sys.stderr)
-    sys.exit(f"giving up: {last}")
+def get(url, headers=None):
+    req = urllib.request.Request(url, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+def from_serpapi(key):
+    """One SerpAPI search per call; daily runs use ~31 of the free monthly quota."""
+    url = "https://serpapi.com/search.json?" + urllib.parse.urlencode({
+        "engine": "google_scholar_author", "author_id": AUTHOR_ID, "hl": "en", "api_key": key})
+    data = json.loads(get(url))
+    if "error" in data:
+        raise RuntimeError(f"SerpAPI error: {data['error']}")
+    # cited_by.table is a list of one-key dicts: citations, h_index, i10_index, each {"all": n, "since_YYYY": m}
+    table = {}
+    for row in data["cited_by"]["table"]:
+        table.update(row)
+    return table["citations"]["all"], table["h_index"]["all"], table["i10_index"]["all"]
+
+
+def from_scholar():
+    body = get(PROFILE, {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    # Stats table cells, in order: citations (all, since), h-index (all, since), i10 (all, since)
+    stats = [int(x) for x in re.findall(r'class="gsc_rsb_std">(\d+)<', body)]
+    if len(stats) < 6:
+        raise RuntimeError("no stats table in response (probably a CAPTCHA page)")
+    return stats[0], stats[2], stats[4]
+
+
+def fetch_stats():
+    key = os.environ.get("SERPAPI_KEY", "").strip()
+    sources = ([("SerpAPI", lambda: from_serpapi(key))] if key else []) + [("Scholar", from_scholar)]
+    errors = []
+    for name, fn in sources:
+        for attempt in range(2):
+            if attempt:
+                time.sleep(15 + random.uniform(0, 10))
+            try:
+                stats = fn()
+                print(f"source: {name}")
+                return stats
+            except Exception as e:  # noqa: BLE001 - report and try again / next source
+                msg = repr(e).replace(key, "***") if key else repr(e)
+                print(f"{name} attempt {attempt + 1} failed: {msg}", file=sys.stderr)
+                errors.append(f"{name}: {msg}")
+    sys.exit("all sources failed; keeping old data")
 
 
 def main():
